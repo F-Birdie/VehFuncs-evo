@@ -1,6 +1,6 @@
 /*
  * VehFuncs Light — f_class + f_extras + variable wheels + f_spoiler + _cl= + _pj= + f_hitch + f_gear/f_fan
- * + f_sld= (slide doors) + f_ang= (door open angle)
+ * + f_sld= (slide doors) + f_ang= (door open angle) + f_belt / f_chain (UV scroll)
  * Logic taken from Junior_Djjr VehFuncs (RecursiveExtras / collapse / wheels / GearAndFan)
  * https://github.com/JuniorDjjr/VehFuncs
  */
@@ -26,6 +26,8 @@
 #include <cctype>
 #include <Windows.h>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
@@ -2466,6 +2468,160 @@ namespace MovingLights
     } gPlugin;
 }
 
+// =============================================================================
+// Belts / chains — f_belt* / f_chain* (UV scroll while the engine is on)
+// Merged from the standalone Belt & Chain plugin.
+// Syntax: f_belt_mu=2  (_mu= speed multiplier). f_chain scrolls with the gas pedal.
+// Geometry is shared between vehicles of the same model, so the scroll offset is
+// kept per model and advanced once per frame.
+// =============================================================================
+
+namespace Belts
+{
+    static const float DEFAULT_BELT_SPEED = 0.012f;
+    static const float GAS_BOOST = 0.020f;
+
+    struct OriginalUVs
+    {
+        std::vector<RwTexCoords> uvs;
+    };
+
+    static std::unordered_map<RpGeometry*, OriginalUVs> g_originalUVs;
+    static std::unordered_map<int, float> g_constantOffsets;
+    static std::unordered_map<int, float> g_gasOffsets;
+    static std::unordered_map<int, int>   g_modelRefCount;
+    static std::unordered_set<int>        g_advancedThisFrame;
+    static std::unordered_set<RpGeometry*> g_processed;
+    static unsigned int g_lastFrameCounter = 0;
+
+    static void ApplyScroll(RpGeometry* geometry, float offset)
+    {
+        if (!geometry || !geometry->texCoords[0])
+            return;
+
+        // (Re)capture the original UVs. The vertex count is checked too: a freed
+        // geometry's address can be reused by a different one, and indexing the old
+        // copy with the new vertex count would read past its end.
+        auto it = g_originalUVs.find(geometry);
+        if (it == g_originalUVs.end() || it->second.uvs.size() != static_cast<size_t>(geometry->numVertices))
+        {
+            OriginalUVs data;
+            data.uvs.resize(geometry->numVertices);
+            RwTexCoords* src = geometry->texCoords[0];
+            for (RwInt32 i = 0; i < geometry->numVertices; ++i)
+                data.uvs[i] = src[i];
+            it = g_originalUVs.insert_or_assign(geometry, std::move(data)).first;
+        }
+
+        const auto& original = it->second.uvs;
+        RwTexCoords* dst = geometry->texCoords[0];
+        float wrapped = offset - floorf(offset);
+
+        RpGeometryLock(geometry, rpGEOMETRYLOCKTEXCOORDS);
+        for (RwInt32 i = 0; i < geometry->numVertices; ++i)
+        {
+            dst[i].u = original[i].u + wrapped;
+            dst[i].v = original[i].v;
+        }
+        RpGeometryUnlock(geometry);
+    }
+
+    static float GetMultiplier(const char* name)
+    {
+        if (!name) return 1.0f;
+        const char* mu = strstr(name, "_mu=");
+        if (!mu) return 1.0f;
+        return static_cast<float>(atof(mu + 4));
+    }
+
+    static bool IsBelt(const char* name) { return name && _strnicmp(name, "f_belt", 6) == 0; }
+    static bool IsChain(const char* name) { return name && _strnicmp(name, "f_chain", 7) == 0; }
+
+    static const char* FindBeltOrChain(RwFrame* frame)
+    {
+        while (frame)
+        {
+            char* name = GetFrameNodeName(frame);
+            if (name && (IsBelt(name) || IsChain(name)))
+                return name;
+            frame = RwFrameGetParent(frame);
+        }
+        return nullptr;
+    }
+
+    struct ScrollCtx
+    {
+        float constantOffset;
+        float gasOffset;
+    };
+
+    static RpAtomic* ScrollAtomicCB(RpAtomic* atomic, void* data)
+    {
+        auto* ctx = static_cast<ScrollCtx*>(data);
+        if (!atomic || !atomic->geometry || g_processed.count(atomic->geometry))
+            return atomic;
+
+        const char* name = FindBeltOrChain(RpAtomicGetFrame(atomic));
+        if (!name) return atomic;
+
+        float mult = GetMultiplier(name);
+        float offset = IsChain(name) ? ctx->gasOffset * mult : ctx->constantOffset * mult;
+
+        ApplyScroll(atomic->geometry, offset);
+        g_processed.insert(atomic->geometry);
+        return atomic;
+    }
+
+    static void OnVehicleSetModel(int modelId)
+    {
+        g_modelRefCount[modelId]++;
+    }
+
+    static void OnVehicleDestroyed(CVehicle* v)
+    {
+        int modelId = v->m_nModelIndex;
+        auto it = g_modelRefCount.find(modelId);
+        if (it != g_modelRefCount.end())
+        {
+            if (--it->second <= 0)
+            {
+                g_modelRefCount.erase(it);
+                g_constantOffsets.erase(modelId);
+                g_gasOffsets.erase(modelId);
+            }
+        }
+    }
+
+    static void Update(CVehicle* vehicle)
+    {
+        if (!vehicle || !vehicle->m_pRwClump || !vehicle->bEngineOn)
+            return;
+
+        const int modelId = vehicle->m_nModelIndex;
+
+        unsigned int frame = CTimer::m_FrameCounter;
+        if (frame != g_lastFrameCounter)
+        {
+            g_advancedThisFrame.clear();
+            g_lastFrameCounter = frame;
+        }
+
+        if (g_advancedThisFrame.find(modelId) == g_advancedThisFrame.end())
+        {
+            float dt = CTimer::ms_fTimeStep;
+            g_constantOffsets[modelId] += dt * DEFAULT_BELT_SPEED;
+            float gas = fabsf(vehicle->m_fGasPedal);
+            g_gasOffsets[modelId] += dt * (DEFAULT_BELT_SPEED + gas * GAS_BOOST);
+            g_advancedThisFrame.insert(modelId);
+        }
+
+        ScrollCtx ctx = { g_constantOffsets[modelId], g_gasOffsets[modelId] };
+
+        g_processed.clear();
+        RpClumpForAllAtomics(vehicle->m_pRwClump, ScrollAtomicCB, &ctx);
+    }
+}
+
 class VehFuncsLight
 {
 public:
@@ -2599,8 +2755,9 @@ public:
                     WriteMemory(0x004C9148, (int)0x004C8E30, true);
             };
 
-        Events::vehicleSetModelEvent += [](CVehicle* vehicle, int)
+        Events::vehicleSetModelEvent += [](CVehicle* vehicle, int modelId)
             {
+                Belts::OnVehicleSetModel(modelId);
                 ExtendedData& d = xData.Get(vehicle);
                 d.nodesProcess = true;
                 if (d.randomSeed == 0)
@@ -2737,6 +2894,9 @@ public:
                 // Junior: hide f_spoiler when tuning spoiler is installed
                 if (d.flags.bUpgradesUpdated)
                     ProcessSpoiler(vehicle, d.spoilerFrames, false);
+
+                // f_belt / f_chain UV scroll (after the node walk so removed extras are gone)
+                Belts::Update(vehicle);
             };
 
         Events::vehicleRenderEvent.after += [](CVehicle* vehicle)
@@ -2777,6 +2937,7 @@ public:
                 AngleOverride::OnVehicleDestroyed(vehicle);
                 SlideDoor::OnVehicleDestroyed(vehicle);
                 Hitch::OnVehicleDestroyed(vehicle);
+                Belts::OnVehicleDestroyed(vehicle);
             };
     }
 } vehFuncsLight;
