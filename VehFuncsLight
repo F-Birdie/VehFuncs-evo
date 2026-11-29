@@ -15,6 +15,7 @@
 #include "CPad.h"
 #include "CPed.h"
 #include "CTrailer.h"
+#include "CPools.h"
 #include "assembly.hpp"
 #include <string>
 #include <list>
@@ -299,8 +300,6 @@ static list<string>& getClassList()
 // No re-link: STATUS_SIMPLE once for 2.5s, then ABANDONED + wake
 // ============================================================
 
-#include "CTrailer.h"
-
 typedef bool(__thiscall* GetTowBarPos_t)(CAutomobile* ths, RwV3d* point, char a3, CAutomobile* a4);
 
 namespace Hitch
@@ -464,6 +463,14 @@ namespace Hitch
             ForceDetachTrailer(cab);
             unhookHoldStart = 0;
         }
+    }
+
+    // If the pending trailer is destroyed inside the block window, forget it so a
+    // reused pool slot is never touched.
+    static void OnVehicleDestroyed(CVehicle* vehicle)
+    {
+        if (s_blockTrailer == vehicle)
+            s_blockTrailer = nullptr;
     }
 }
 
@@ -665,18 +672,23 @@ static void ProcessClassesRecursive(RwFrame* frame, CVehicle* vehicle, bool bSub
             tempNode = tempNode->next;
             continue;
         }
-        // '?' conditions not supported in Light
-        if (tempNodeName.find('?') != string::npos)
+        // '?' conditions are not evaluated in Light, but a class that has one in its
+        // name is still a normal class: it stays selectable and the condition part
+        // is simply ignored (stripped from the class name below).
+
+        size_t foundDigit = tempNodeName.find("[");
+        int percent = 100;
+        if (foundDigit != string::npos)
+            percent = stoi(&tempNodeName[foundDigit + 1]);
+
+        // A class with percent <= 0 can never be selected; leaving it in the list
+        // could make the selection loop below spin forever.
+        if (percent <= 0)
         {
             tempNode = tempNode->next;
             continue;
         }
-
-        size_t foundDigit = tempNodeName.find("[");
-        if (foundDigit != string::npos)
-            classNodesPercent.push_back(stoi(&tempNodeName[foundDigit + 1]));
-        else
-            classNodesPercent.push_back(100);
+        classNodesPercent.push_back(percent);
 
         classNodes.push_back(tempNode);
         totalClass++;
@@ -715,22 +727,14 @@ static void ProcessClassesRecursive(RwFrame* frame, CVehicle* vehicle, bool bSub
         string className = GetFrameNodeName(classNodes[random]);
         className = className.substr(0, 24);
 
-        size_t found1 = className.find_first_of("_");
-        size_t found2 = className.find_first_of("[");
-        size_t found3 = className.find_first_of(":");
-        if (found1 != string::npos || found2 != string::npos || found3 != string::npos)
+        // Class name ends at the first of '_' '[' ':' '?'
+        size_t cutPos = className.find_first_of("_[:?");
+        if (cutPos != string::npos)
         {
-            size_t cutPos = string::npos;
-            if (found1 != string::npos) cutPos = found1;
-            if (found2 != string::npos && (cutPos == string::npos || found2 < cutPos)) cutPos = found2;
-            if (found3 != string::npos && (cutPos == string::npos || found3 < cutPos)) cutPos = found3;
-            if (cutPos != string::npos)
+            string classNameFixed = className.substr(0, cutPos);
+            if (classNameFixed.length() > 0)
             {
-                string classNameFixed = className.substr(0, cutPos);
-                if (classNameFixed.length() > 0)
-                {
-                    getClassList().push_back(classNameFixed);
-                }
+                getClassList().push_back(classNameFixed);
             }
         }
         else
@@ -745,6 +749,7 @@ static void ProcessClassesRecursive(RwFrame* frame, CVehicle* vehicle, bool bSub
 
 // ============================================================
 // Junior ProcessExtraRecursive — exact
+// (arrays are 35 wide: up to 32 children + the sentinel written at index frames+1)
 // ============================================================
 
 static void ProcessExtraRecursive(RwFrame* frame, CVehicle* vehicle)
@@ -778,8 +783,8 @@ static void ProcessExtraRecursive(RwFrame* frame, CVehicle* vehicle)
 
         int frames = 0;
         int classFrames = 0;
-        RwFrame* extraFrames[33];
-        RwFrame* extraFramesMatchClass[33];
+        RwFrame* extraFrames[35];
+        RwFrame* extraFramesMatchClass[35];
         memset(extraFrames, 0, sizeof(extraFrames));
         memset(extraFramesMatchClass, 0, sizeof(extraFramesMatchClass));
 
@@ -894,7 +899,7 @@ static void ProcessExtraRecursive(RwFrame* frame, CVehicle* vehicle)
         } while (i < selectVariations);
 
         // Delete all not selected nodes — Junior exact
-        for (int j = 0; j < 33; j++)
+        for (int j = 0; j < 35; j++)
         {
             if (extraFrames[j] == (RwFrame*)1) break;
             if (extraFrames[j] != nullptr && extraFrames[j] != 0)
@@ -1805,42 +1810,12 @@ static void __cdecl CustomAssignRemapTxd(const char* txdName, uint16_t txdId)
 
 
 // ============================================================
-// VehFuncs Extras — f_sld= (slide doors) + f_ang= (open angle)
+// VehFuncs Extras — f_sld= (slide doors) + f_ang= (door open angle)
 // Separate from Junior core; heli ped entry via ProcessOpenDoor VMT
 // ============================================================
 
 namespace VehFuncsExtrasShared
 {
-    static bool CarNodeToDoorIndex(eCarNodes node, int& outDoorIndex)
-    {
-        switch (node)
-        {
-        case CAR_BONNET:  outDoorIndex = 0; return true;
-        case CAR_BOOT:    outDoorIndex = 1; return true;
-        case CAR_DOOR_LF: outDoorIndex = 2; return true;
-        case CAR_DOOR_RF: outDoorIndex = 3; return true;
-        case CAR_DOOR_LR: outDoorIndex = 4; return true;
-        case CAR_DOOR_RR: outDoorIndex = 5; return true;
-        default: return false;
-        }
-    }
-
-    static void CollectParents(RwFrame* frame, std::unordered_map<RwFrame*, RwFrame*>& parentOf)
-    {
-        if (!frame) return;
-        for (RwFrame* child = frame->child; child; child = child->next)
-        {
-            parentOf[child] = frame;
-            CollectParents(child, parentOf);
-        }
-    }
-
-    // eCarNodes / eHeliNodes agree 0–11; diverge from 12 (bonnet/boot vs rudder…)
-    static int MaxNodeForVehicle(bool isHeli)
-    {
-        return isHeli ? (HELI_DOOR_LR + 1) : CAR_NUM_NODES;
-    }
-
     static bool IsHelicopter(CVehicle* vehicle)
     {
         if (!vehicle) return false;
@@ -1854,22 +1829,6 @@ namespace VehFuncsExtrasShared
         default:
             return false;
         }
-    }
-
-    static std::vector<CVehicle*> g_activeHelis;
-
-    static void TrackIfHeli(CVehicle* vehicle)
-    {
-        if (!IsHelicopter(vehicle)) return;
-        if (std::find(g_activeHelis.begin(), g_activeHelis.end(), vehicle) == g_activeHelis.end())
-            g_activeHelis.push_back(vehicle);
-    }
-
-    static void StopTracking(CVehicle* vehicle)
-    {
-        auto it = std::find(g_activeHelis.begin(), g_activeHelis.end(), vehicle);
-        if (it != g_activeHelis.end())
-            g_activeHelis.erase(it);
     }
 }
 
@@ -2062,17 +2021,7 @@ namespace SlideDoor
 
     static bool IsHelicopter(CVehicle* vehicle)
     {
-        if (!vehicle) return false;
-        if (vehicle->m_nVehicleClass == VEHICLE_HELI)
-            return true;
-        switch (vehicle->m_nModelIndex)
-        {
-        case 417: case 425: case 447: case 469:
-        case 487: case 488: case 497: case 548: case 563:
-            return true;
-        default:
-            return false;
-        }
+        return VehFuncsExtrasShared::IsHelicopter(vehicle);
     }
 
     static float ApplyAxisSlide(float closed, float offset, float ratio, float sliceStart, float sliceEnd)
@@ -2676,7 +2625,6 @@ public:
                 // f_sld= / f_ang=
                 AngleOverride::g_processedVehicles[vehicle] = false;
                 SlideDoor::g_slideData[vehicle] = SlideDoor::SlideData{};
-                VehFuncsExtrasShared::TrackIfHeli(vehicle);
             };
 
         Events::vehicleRenderEvent.before += [](CVehicle* vehicle)
@@ -2802,12 +2750,22 @@ public:
                 }
             };
 
-        // Helicopters: f_ang= + f_sld= (render event unreliable for helis)
+        // Helicopters: f_ang= + f_sld= (render event unreliable for helis).
+        // Walks the vehicle pool instead of keeping a list of raw pointers, so a
+        // destroyed heli can never be left behind in a stale list.
         Events::processScriptsEvent += []
             {
-                for (CVehicle* vehicle : VehFuncsExtrasShared::g_activeHelis)
+                auto* pool = CPools::ms_pVehiclePool;
+                if (!pool)
+                    return;
+
+                for (int i = 0; i < pool->m_nSize; ++i)
                 {
-                    if (!vehicle) continue;
+                    CVehicle* vehicle = pool->GetAt(i); // null for free slots
+                    if (!vehicle || !vehicle->m_pRwClump)
+                        continue;
+                    if (!VehFuncsExtrasShared::IsHelicopter(vehicle))
+                        continue;
                     AngleOverride::Update(static_cast<CAutomobile*>(vehicle));
                     SlideDoor::Update(static_cast<CAutomobile*>(vehicle));
                 }
@@ -2818,7 +2776,7 @@ public:
                 if (!vehicle) return;
                 AngleOverride::OnVehicleDestroyed(vehicle);
                 SlideDoor::OnVehicleDestroyed(vehicle);
-                VehFuncsExtrasShared::StopTracking(vehicle);
+                Hitch::OnVehicleDestroyed(vehicle);
             };
     }
 } vehFuncsLight;
@@ -2831,7 +2789,10 @@ extern "C" __declspec(dllexport) void Ext_SetCarSeed(CVehicle* vehicle, int seed
     ExtendedData& d = xData.Get(vehicle);
     d.randomSeed = seed;
     d.randomSeedUsage = 0;
-    d.nodesProcess = true;
+    // Do NOT force nodesProcess = true here. The seed only matters before the first
+    // node walk (which is already pending on a fresh vehicle). Re-running the walk on an
+    // already processed clump duplicates the gear/fan/pedal/spoiler entries, leaks the
+    // pedal rest-pose backups and cannot restore nodes that were already destroyed.
 }
 
 extern "C" __declspec(dllexport) int Ext_GetCarSeed(CVehicle* vehicle)
