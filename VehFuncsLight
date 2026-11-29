@@ -1873,41 +1873,62 @@ namespace VehFuncsExtrasShared
     }
 }
 
+// =============================================================================
+// Door Overrides (f_ang= + f_sld=) — improved
+// Single scan, RwFrameGetParent, heli path preserved.
+// =============================================================================
+
 namespace AngleOverride
 {
-    using namespace VehFuncsExtrasShared;
-
-    static bool TryGetAngleOverrideRadians(RwFrame* parentFrame, float& outRadians)
+    static bool CarNodeToDoorIndex(eCarNodes node, int& outDoorIndex)
     {
-        if (!parentFrame) return false;
-        char* parentName = GetFrameNodeName(parentFrame);
+        switch (node)
+        {
+        case CAR_BONNET:   outDoorIndex = 0; return true;
+        case CAR_BOOT:     outDoorIndex = 1; return true;
+        case CAR_DOOR_LF:  outDoorIndex = 2; return true;
+        case CAR_DOOR_RF:  outDoorIndex = 3; return true;
+        case CAR_DOOR_LR:  outDoorIndex = 4; return true;
+        case CAR_DOOR_RR:  outDoorIndex = 5; return true;
+        default:           return false;
+        }
+    }
+
+    static bool TryGetAngleOverrideRadians(const char* parentName, float& outRadians)
+    {
         if (!parentName) return false;
-        if (strncmp(parentName, "f_ang=", 6) != 0) return false;
+        const char* prefix = "f_ang=";
+        const size_t prefixLen = 6;
+        if (strncmp(parentName, prefix, prefixLen) != 0) return false;
+
         char* end = nullptr;
-        long degrees = strtol(parentName + 6, &end, 10);
-        if (end == parentName + 6) return false;
+        long degrees = strtol(parentName + prefixLen, &end, 10);
+        if (end == parentName + prefixLen) return false;
+
         outRadians = degrees * (3.14159265f / 180.0f);
         return true;
     }
 
     static std::unordered_map<CVehicle*, bool> g_processedVehicles;
 
-    static void ScanVehicle(CAutomobile* automobile, bool isHeli)
+    static void Update(CAutomobile* automobile)
     {
         CVehicle* vehicle = static_cast<CVehicle*>(automobile);
-        if (g_processedVehicles[vehicle]) return;
+        if (!vehicle || g_processedVehicles[vehicle]) return;
         if (!vehicle->m_pRwClump)
         {
             g_processedVehicles[vehicle] = true;
             return;
         }
 
-        int maxNode = MaxNodeForVehicle(isHeli);
-        RwFrame* rootFrame = reinterpret_cast<RwFrame*>(vehicle->m_pRwClump->object.parent);
-        std::unordered_map<RwFrame*, RwFrame*> parentOf;
-        CollectParents(rootFrame, parentOf);
+        const bool applyAngle = vehicle->m_nVehicleClass == VEHICLE_AUTOMOBILE;
+        if (!applyAngle)
+        {
+            g_processedVehicles[vehicle] = true;
+            return;
+        }
 
-        for (int node = CAR_NODE_NONE; node < maxNode; ++node)
+        for (int node = CAR_NODE_NONE; node < CAR_NUM_NODES; ++node)
         {
             RwFrame* dummyFrame = automobile->m_aCarNodes[node];
             if (!dummyFrame) continue;
@@ -1916,23 +1937,19 @@ namespace AngleOverride
             if (!CarNodeToDoorIndex(static_cast<eCarNodes>(node), doorIndex))
                 continue;
 
-            auto it = parentOf.find(dummyFrame);
-            RwFrame* parentFrame = (it != parentOf.end()) ? it->second : nullptr;
+            RwFrame* parentFrame = RwFrameGetParent(dummyFrame);
+            if (!parentFrame) continue;
+
+            char* parentName = GetFrameNodeName(parentFrame);
             float radians;
-            if (TryGetAngleOverrideRadians(parentFrame, radians))
+            if (TryGetAngleOverrideRadians(parentName, radians))
                 automobile->m_doors[doorIndex].m_fOpenAngle = radians;
         }
+
         g_processedVehicles[vehicle] = true;
     }
 
-    void Update(CAutomobile* automobile)
-    {
-        if (!automobile) return;
-        bool isHeli = IsHelicopter(static_cast<CVehicle*>(automobile));
-        ScanVehicle(automobile, isHeli);
-    }
-
-    void OnVehicleDestroyed(CVehicle* vehicle)
+    static void OnVehicleDestroyed(CVehicle* vehicle)
     {
         g_processedVehicles.erase(vehicle);
     }
@@ -1940,22 +1957,44 @@ namespace AngleOverride
 
 namespace SlideDoor
 {
-    using namespace VehFuncsExtrasShared;
+    static bool CarNodeToDoorIndex(eCarNodes node, int& outDoorIndex)
+    {
+        switch (node)
+        {
+        case CAR_BONNET:  outDoorIndex = 0; return true;
+        case CAR_BOOT:    outDoorIndex = 1; return true;
+        case CAR_DOOR_LF: outDoorIndex = 2; return true;
+        case CAR_DOOR_RF: outDoorIndex = 3; return true;
+        case CAR_DOOR_LR: outDoorIndex = 4; return true;
+        case CAR_DOOR_RR: outDoorIndex = 5; return true;
+        default: return false;
+        }
+    }
+
+    static int MaxNodeForVehicle(bool isHeli)
+    {
+        return isHeli ? (HELI_DOOR_LR + 1) : CAR_NUM_NODES;
+    }
 
     static bool TryGetSlideOverride(const char* parentName, CVector& outOffset)
     {
-        if (strncmp(parentName, "f_sld=", 6) != 0)
+        if (!parentName || strncmp(parentName, "f_sld=", 6) != 0)
             return false;
+
         const char* cursor = parentName + 6;
         char* end = nullptr;
+
         float x = strtof(cursor, &end);
         if (end == cursor || *end != ',') return false;
         cursor = end + 1;
+
         float y = strtof(cursor, &end);
         if (end == cursor || *end != ',') return false;
         cursor = end + 1;
+
         float z = strtof(cursor, &end);
         if (end == cursor) return false;
+
         outOffset = CVector(x, y, z);
         return true;
     }
@@ -1973,6 +2012,7 @@ namespace SlideDoor
         AxisSlices result;
         struct AxisEntry { int idx; float mag; };
         std::vector<AxisEntry> active;
+
         if (offset.x != 0.0f) active.push_back({ 0, std::fabs(offset.x) });
         if (offset.y != 0.0f) active.push_back({ 1, std::fabs(offset.y) });
         if (offset.z != 0.0f) active.push_back({ 2, std::fabs(offset.z) });
@@ -2019,6 +2059,21 @@ namespace SlideDoor
     };
 
     static std::unordered_map<CVehicle*, SlideData> g_slideData;
+
+    static bool IsHelicopter(CVehicle* vehicle)
+    {
+        if (!vehicle) return false;
+        if (vehicle->m_nVehicleClass == VEHICLE_HELI)
+            return true;
+        switch (vehicle->m_nModelIndex)
+        {
+        case 417: case 425: case 447: case 469:
+        case 487: case 488: case 497: case 548: case 563:
+            return true;
+        default:
+            return false;
+        }
+    }
 
     static float ApplyAxisSlide(float closed, float offset, float ratio, float sliceStart, float sliceEnd)
     {
@@ -2094,15 +2149,6 @@ namespace SlideDoor
         }
 
         int maxNode = MaxNodeForVehicle(isHeli);
-        RwFrame* rootFrame = reinterpret_cast<RwFrame*>(vehicle->m_pRwClump->object.parent);
-        if (!rootFrame)
-        {
-            data.scanned = true;
-            return;
-        }
-
-        std::unordered_map<RwFrame*, RwFrame*> parentOf;
-        CollectParents(rootFrame, parentOf);
 
         for (int node = CAR_NODE_NONE; node < maxNode; ++node)
         {
@@ -2113,10 +2159,10 @@ namespace SlideDoor
             if (!CarNodeToDoorIndex(static_cast<eCarNodes>(node), doorIndex))
                 continue;
 
-            auto parentIt = parentOf.find(dummyFrame);
-            if (parentIt == parentOf.end()) continue;
+            RwFrame* parentFrame = RwFrameGetParent(dummyFrame);
+            if (!parentFrame) continue;
 
-            char* parentName = GetFrameNodeName(parentIt->second);
+            char* parentName = GetFrameNodeName(parentFrame);
             if (!parentName) continue;
 
             CVector offset;
@@ -2164,44 +2210,312 @@ namespace SlideDoor
     }
 
     using ProcessOpenDoor_t = void(__thiscall*)(CVehicle*, CPed*, uint32_t, uint32_t, uint32_t, float);
-    static ProcessOpenDoor_t Real_ProcessOpenDoor = nullptr;
+    static ProcessOpenDoor_t Real_ProcessOpenDoor_Auto = nullptr;
+    static ProcessOpenDoor_t Real_ProcessOpenDoor_Heli = nullptr;
 
-    static void __fastcall ProcessOpenDoor_Hook(CVehicle* self, void*, CPed* ped,
-        uint32_t doorComponentId, uint32_t arg2, uint32_t arg3, float arg4)
+    static void AfterOpenDoor(CVehicle* self)
     {
-        if (Real_ProcessOpenDoor)
-            Real_ProcessOpenDoor(self, ped, doorComponentId, arg2, arg3, arg4);
-
-        if (!self)
+        if (!self || !self->m_pRwClump)
             return;
         if (self->m_nVehicleClass != VEHICLE_AUTOMOBILE &&
             self->m_nVehicleClass != VEHICLE_HELI)
             return;
-
         Update(static_cast<CAutomobile*>(self));
     }
 
-    static void PatchProcessOpenDoorSlot(uintptr_t* vmt)
+    static void __fastcall ProcessOpenDoor_Hook_Auto(CVehicle* self, void*, CPed* ped,
+        uint32_t doorComponentId, uint32_t arg2, uint32_t arg3, float arg4)
+    {
+        if (Real_ProcessOpenDoor_Auto)
+            Real_ProcessOpenDoor_Auto(self, ped, doorComponentId, arg2, arg3, arg4);
+        AfterOpenDoor(self);
+    }
+
+    static void __fastcall ProcessOpenDoor_Hook_Heli(CVehicle* self, void*, CPed* ped,
+        uint32_t doorComponentId, uint32_t arg2, uint32_t arg3, float arg4)
+    {
+        if (Real_ProcessOpenDoor_Heli)
+            Real_ProcessOpenDoor_Heli(self, ped, doorComponentId, arg2, arg3, arg4);
+        AfterOpenDoor(self);
+    }
+
+    static void PatchProcessOpenDoorSlot(uintptr_t* vmt, ProcessOpenDoor_t& realOut, void* hook)
     {
         if (!vmt) return;
         const int slot = 28;
+        if (vmt[slot] == reinterpret_cast<uintptr_t>(hook))
+            return;
+
         DWORD oldProt;
         if (!VirtualProtect(&vmt[slot], sizeof(uintptr_t), PAGE_READWRITE, &oldProt))
             return;
-        if (!Real_ProcessOpenDoor)
-            Real_ProcessOpenDoor = reinterpret_cast<ProcessOpenDoor_t>(vmt[slot]);
-        vmt[slot] = reinterpret_cast<uintptr_t>(&ProcessOpenDoor_Hook);
+
+        if (!realOut)
+            realOut = reinterpret_cast<ProcessOpenDoor_t>(vmt[slot]);
+
+        vmt[slot] = reinterpret_cast<uintptr_t>(hook);
         VirtualProtect(&vmt[slot], sizeof(uintptr_t), oldProt, &oldProt);
     }
 
     static void InstallProcessOpenDoorHooks()
     {
-        // US 1.0 HOODLUM
-        PatchProcessOpenDoorSlot(reinterpret_cast<uintptr_t*>(0x871120)); // CAutomobile
-        PatchProcessOpenDoorSlot(reinterpret_cast<uintptr_t*>(0x871680)); // CHeli
+        PatchProcessOpenDoorSlot(reinterpret_cast<uintptr_t*>(0x871120), Real_ProcessOpenDoor_Auto,
+            reinterpret_cast<void*>(&ProcessOpenDoor_Hook_Auto));
+        PatchProcessOpenDoorSlot(reinterpret_cast<uintptr_t*>(0x871680), Real_ProcessOpenDoor_Heli,
+            reinterpret_cast<void*>(&ProcessOpenDoor_Hook_Heli));
     }
 }
+// =============================================================================
+// Moving Light Dummies (for VehFuncs Light)
+// Lights parented under bonnet/boot/doors follow those parts.
+// Includes clump invalidation on model change.
+// =============================================================================
 
+namespace MovingLights
+{
+    constexpr unsigned PREPROCESS_HIERARCHY = 0x4C8E60;
+    constexpr unsigned DO_VEHICLE_LIGHTS = 0x6E1A60;
+
+    using PreprocessFn = void(__thiscall*)(CVehicleModelInfo*);
+    using DoLightsFn = void(__thiscall*)(CVehicle*, CMatrix*, unsigned);
+    static PreprocessFn origPreprocess = reinterpret_cast<PreprocessFn>(PREPROCESS_HIERARCHY);
+    static DoLightsFn   origDoVehicleLights = reinterpret_cast<DoLightsFn>(DO_VEHICLE_LIGHTS);
+
+    static const char* kLightNames[4] = { "headlights", "taillights", "headlights2", "taillights2" };
+    static const char* kMovingParts[] = {
+        "bonnet_dummy", "boot_dummy",
+        "door_lf_dummy", "door_rf_dummy", "door_lr_dummy", "door_rr_dummy",
+    };
+
+    constexpr bool kStopLightsWhenPartDamaged = true;
+    static bool IsDamagedStatus(unsigned status) { return status == 1 || status == 3 || status == 4; }
+
+    static int DoorIndexOf(const char* name) {
+        if (_stricmp(name, "bonnet_dummy") == 0)  return 0;
+        if (_stricmp(name, "boot_dummy") == 0)    return 1;
+        if (_stricmp(name, "door_lf_dummy") == 0) return 2;
+        if (_stricmp(name, "door_rf_dummy") == 0) return 3;
+        if (_stricmp(name, "door_lr_dummy") == 0) return 4;
+        if (_stricmp(name, "door_rr_dummy") == 0) return 5;
+        return -1;
+    }
+
+    struct FindCtx {
+        const char* name;
+        RwFrame* found;
+    };
+
+    static RwFrame* FindFrameCB(RwFrame* frame, void* data) {
+        auto* ctx = static_cast<FindCtx*>(data);
+        const char* n = GetFrameNodeName(frame);
+        if (n && _stricmp(n, ctx->name) == 0) {
+            ctx->found = frame;
+            return nullptr;
+        }
+        RwFrameForAllChildren(frame, FindFrameCB, ctx);
+        return ctx->found ? nullptr : frame;
+    }
+
+    static RwFrame* FindFrame(RwFrame* root, const char* name) {
+        FindCtx ctx = { name, nullptr };
+        RwFrameForAllChildren(root, FindFrameCB, &ctx);
+        return ctx.found;
+    }
+
+    static bool IsMovingPart(const char* name) {
+        for (const char* part : kMovingParts) {
+            if (_stricmp(name, part) == 0)
+                return true;
+        }
+        return false;
+    }
+
+    struct Link {
+        bool        valid = false;
+        std::string part;
+        RwV3d       local{};
+        int         door = -1;
+    };
+    struct ModelLinks {
+        bool any = false;
+        Link slot[4];
+    };
+    static std::unordered_map<const void*, ModelLinks> g_links;
+
+    static void CaptureLinks(CVehicleModelInfo* mi, RpClump* clump) {
+        ModelLinks links;
+        RwFrame* root = RpClumpGetFrame(clump);
+
+        for (int i = 0; i < 4; i++) {
+            RwFrame* dummy = FindFrame(root, kLightNames[i]);
+            if (!dummy)
+                continue;
+
+            RwV3d p = RwFrameGetMatrix(dummy)->pos;
+            for (RwFrame* f = RwFrameGetParent(dummy); f && f != root; f = RwFrameGetParent(f)) {
+                const char* n = GetFrameNodeName(f);
+                if (n && IsMovingPart(n)) {
+                    links.slot[i].valid = true;
+                    links.slot[i].part = n;
+                    links.slot[i].local = p;
+                    links.slot[i].door = DoorIndexOf(n);
+                    links.any = true;
+                    break;
+                }
+                RwV3dTransformPoints(&p, &p, 1, RwFrameGetMatrix(f));
+            }
+        }
+
+        if (links.any)
+            g_links[mi] = links;
+        else
+            g_links.erase(mi);
+    }
+
+    static void __fastcall PreprocessHook(CVehicleModelInfo* mi, void*) {
+        if (RpClump* clump = reinterpret_cast<RpClump*>(mi->m_pRwObject))
+            CaptureLinks(mi, clump);
+        origPreprocess(mi);
+    }
+
+    struct VehicleFrames {
+        RpClump* clump = nullptr;
+        RwFrame* part[4] = {};
+    };
+    static std::unordered_map<CVehicle*, VehicleFrames> g_vehicles;
+
+    static CVector CurrentPos(RpClump* clump, RwFrame* part, const RwV3d& local) {
+        RwFrame* root = RpClumpGetFrame(clump);
+        RwV3d p = local;
+        for (RwFrame* f = part; f && f != root; f = RwFrameGetParent(f))
+            RwV3dTransformPoints(&p, &p, 1, RwFrameGetMatrix(f));
+        return CVector(p.x, p.y, p.z);
+    }
+
+    static bool HasDamageManager(CVehicle* v) {
+        const unsigned vmt = *reinterpret_cast<unsigned*>(v);
+        return vmt == 0x871120 || vmt == 0x871948;
+    }
+
+    struct PartState {
+        bool anyOk = false, anyDam = false;
+        bool okVisible = false, damVisible = false;
+    };
+
+    static RpAtomic* __cdecl PartAtomicCB(RpAtomic* atomic, void* data) {
+        auto* s = static_cast<PartState*>(data);
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(atomic);
+        const int pluginOffset = *reinterpret_cast<const int*>(0x008D608C);
+        const unsigned compFlags = *reinterpret_cast<const uint16_t*>(b + pluginOffset + 2);
+        const bool visible = (atomic->object.object.flags & 0x4) != 0;
+
+        if (compFlags & 1) { s->anyOk = true;  s->okVisible |= visible; }
+        if (compFlags & 2) { s->anyDam = true; s->damVisible |= visible; }
+        return atomic;
+    }
+
+    static RwFrame* __cdecl PartFrameCB(RwFrame* frame, void* data) {
+        RwFrameForAllObjects(frame, reinterpret_cast<RwObjectCallBack>(PartAtomicCB), data);
+        RwFrameForAllChildren(frame, PartFrameCB, data);
+        return frame;
+    }
+
+    static bool PartIsBroken(RwFrame* part, unsigned fallbackStatus) {
+        PartState s;
+        PartFrameCB(part, &s);
+
+        if (!s.anyOk && !s.anyDam)
+            return IsDamagedStatus(fallbackStatus);
+
+        if (s.anyDam && s.damVisible)
+            return true;
+        if (s.anyOk && !s.okVisible && !s.damVisible)
+            return true;
+        return false;
+    }
+
+    void __fastcall DoVehicleLightsHook(CVehicle* self, void*, CMatrix* matrix, unsigned flags) {
+        auto* mi = static_cast<CVehicleModelInfo*>(CModelInfo::GetModelInfo(self->m_nModelIndex));
+        const auto it = mi ? g_links.find(mi) : g_links.end();
+        if (it == g_links.end() || !mi->m_pVehicleStruct || !self->m_pRwClump) {
+            origDoVehicleLights(self, matrix, flags);
+            return;
+        }
+
+        const ModelLinks& links = it->second;
+        VehicleFrames& vf = g_vehicles[self];
+        if (vf.clump != self->m_pRwClump) {
+            vf.clump = self->m_pRwClump;
+            for (int i = 0; i < 4; i++)
+                vf.part[i] = links.slot[i].valid ? FindFrame(RpClumpGetFrame(vf.clump), links.slot[i].part.c_str()) : nullptr;
+        }
+
+        CVector* dummies = mi->m_pVehicleStruct->m_avDummyPos;
+        const CVector saved[4] = { dummies[0], dummies[1], dummies[2], dummies[3] };
+        for (int i = 0; i < 4; i++) {
+            if (links.slot[i].valid && vf.part[i])
+                dummies[i] = CurrentPos(vf.clump, vf.part[i], links.slot[i].local);
+        }
+
+        bool frontDead = false;
+        bool rearDead = false;
+        CDamageManager* dm = HasDamageManager(self) ? &static_cast<CAutomobile*>(self)->m_damageManager : nullptr;
+        if (kStopLightsWhenPartDamaged && dm) {
+            for (int i = 0; i < 4; i++) {
+                const Link& l = links.slot[i];
+                if (!l.valid || !vf.part[i])
+                    continue;
+                const unsigned status = l.door >= 0 ? dm->GetDoorStatus(static_cast<eDoors>(l.door)) : 0;
+                if (PartIsBroken(vf.part[i], status)) {
+                    if (i == 0 || i == 2)
+                        frontDead = true;
+                    else
+                        rearDead = true;
+                }
+            }
+        }
+
+        const bool kill[4] = { frontDead, frontDead, rearDead, rearDead };
+        unsigned savedLight[4] = {};
+        for (int l = 0; l < 4; l++) {
+            if (dm && kill[l]) {
+                savedLight[l] = dm->GetLightStatus(static_cast<eLights>(l));
+                dm->SetLightStatus(static_cast<eLights>(l), 1);
+            }
+        }
+
+        origDoVehicleLights(self, matrix, flags);
+
+        for (int l = 0; l < 4; l++) {
+            if (dm && kill[l])
+                dm->SetLightStatus(static_cast<eLights>(l), savedLight[l]);
+        }
+
+        for (int i = 0; i < 4; i++)
+            dummies[i] = saved[i];
+    }
+
+    static void RedirectCalls(unsigned target, void* hook) {
+        for (unsigned a = 0x401000; a < 0x857000 - 5; ++a) {
+            if (*reinterpret_cast<const uint8_t*>(a) != 0xE8)
+                continue;
+            const int32_t rel = *reinterpret_cast<const int32_t*>(a + 1);
+            if (a + 5 + rel == target)
+                patch::RedirectCall(a, hook);
+        }
+    }
+
+    class Plugin {
+    public:
+        Plugin() {
+            RedirectCalls(PREPROCESS_HIERARCHY, reinterpret_cast<void*>(&PreprocessHook));
+            RedirectCalls(DO_VEHICLE_LIGHTS, reinterpret_cast<void*>(&DoVehicleLightsHook));
+
+            Events::vehicleSetModelEvent += [](CVehicle* veh, int) { g_vehicles.erase(veh); };
+            Events::vehicleDtorEvent += [](CVehicle* veh) { g_vehicles.erase(veh); };
+        }
+    } gPlugin;
+}
 
 class VehFuncsLight
 {
